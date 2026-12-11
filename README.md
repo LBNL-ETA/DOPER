@@ -78,9 +78,11 @@ The `parameter` input contains the following entries:
 * `site`: general characteristics of the site, interconnection constraints, and regulation requirements
 * `network`: for multi-node models, this optional field includes data to characterize the network topology, map loads and resources to each node, and characterize the lines connecting nodes
 * `tariff`: energy and power rates. Tariff time periods are provided in the separate time-series input. See [Tariff](#tariff) section below for details on loading built-in or custom tariffs.
-* `batteries`: a list of battery dicts with technical characteristics of each battery resource. Note: this is necessary because we have enabled `battery` in the 'system' field. 
+* `batteries`: a list of battery dicts with technical characteristics of each battery resource. Note: this is necessary because we have enabled `battery` in the 'system' field.
 * `gensets`: a list of genset dicts with technical characteristics of each generator resource. Note: this is necessary because we have enabled `genset` in the 'system' field.
 * `load_control`: a list of load control dicts with technical characteristics of each load control resource. Note: this is necessary because we have enabled `load_control` in the 'system' field. See [Load Control](#load-control) below for all available fields.
+
+Please refer to documentation on [Defining Parameter Object](https://github.com/LBNL-ETA/DOPER/blob/master/docs/parameter.md) for the full list of fields available for each technology type.
 
 #### Load Control
 

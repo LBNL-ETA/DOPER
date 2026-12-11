@@ -254,8 +254,10 @@ This item is a list of batteries or electric vehicles present on-site. To includ
 
 * `name` [str] unique name of the battery that will be used to reference its dispatch profile from the optimization results.
 * `capacity` [float] total energy capacity of the battery [kWh]
-* `power_charge` [float] total power charging capacity of the battery [kW]
-* `power_discharge` [float] total power discharging capacity of the battery [kW]
+* `power_charge` [float **or** list] maximum charging power of the battery [kW]. Accepts either:
+  * **Scalar float** — constant power limit applied across all SOC levels (original behaviour).
+  * **2-D table** (list of `[soc, p_charge, p_discharge]` rows, or equivalent numpy array) — piecewise-linear limit that varies with SOC. See [Battery Power Limits](#battery-power-limits) below for the optional SOC-dependent power limit feature.
+* `power_discharge` [float] total power discharging capacity of the battery [kW]. When `power_charge` is a table, this scalar value is still required and serves as the Big-M upper bound for the binary charge/discharge mutual-exclusion constraint. The actual SOC-dependent discharge limit is taken from column 3 of the table.
 * `efficiency_charging` [float] charging efficiency of the battery [-]
 * `efficiency_discharging` [float] discharging efficiency of the battery [-]
 * `soc_min` [float] minimum allowable state-of-charge of the battery [-]
@@ -314,6 +316,48 @@ When batteries are enabled, the following Pyomo variables are added to the model
 * `model.battery_cycle_power_change[ts, b]` — absolute change in net battery power (charge − discharge) between consecutive timesteps [kW]. At the first timestep the previous power is taken from `battery_power`.
 * `model.battery_cycle_cost[b]` — total cycle cost accumulated over the full horizon for each individual battery [$]. Computed as `sum(battery_cycle_power_change[ts, b] * bat_cycle_cost[b] for ts in model.ts)`.
 * `model.battery_cycle_cost_total` — aggregate cycle cost across all batteries [$]. Equal to `sum(battery_cycle_cost[b] for b in model.batteries)`.
+
+#### Battery Power Limits
+
+By default, `power_charge` and `power_discharge` in each battery dict are plain scalars that set a constant maximum power regardless of state of charge:
+
+```python
+parameter['batteries'] = [
+    {
+        'name': 'libat01',
+        'capacity': 200,
+        'power_charge': 50,    # kW, constant limit at all SOC levels
+        'power_discharge': 50,
+        # ... other required fields
+    }
+]
+```
+
+`power_charge` can optionally be replaced with a 2-D piecewise-linear table to model batteries whose charge and discharge capability varies with SOC (e.g. lithium-ion cells that must taper charge current near full charge). Each row of the table is `[SOC, max_charge_power, max_discharge_power]`, where discharge power is expressed as a negative value:
+
+```python
+parameter['batteries'] = [
+    {
+        'name': 'libat01',
+        'capacity': 200,
+        'power_charge': [          # [SOC, p_charge (>=0), p_discharge (<=0)]
+            [0.0,  50,    0],      # fully depleted: full charge, no discharge
+            [0.2,  50,  -10],      # 20 % SOC: full charge, light discharge
+            [0.8,  50,  -50],      # 80 % SOC: full charge, full discharge
+            [0.9,  20,  -50],      # 90 % SOC: charge tapers
+            [1.0,   0,  -50],      # fully charged: no charging allowed
+        ],
+        'power_discharge': 50,     # kW -- peak value, still required as a scalar
+        # ... other required fields
+    }
+]
+```
+
+The SOC breakpoints must be strictly increasing. **Both the charge and discharge limit curves must be concave** — that is, their slopes must be non-increasing from left to right. This is a natural property of real battery taper characteristics (the charge limit only ever decreases toward full charge; the discharge limit only ever increases toward full discharge then stays flat). A `ValueError` is raised at model construction time if either curve is not concave.
+
+When both curves are concave, the limits are enforced as a set of linear inequality constraints of the form `P ≤ slope × SOC + intercept`, one per PWL segment. This keeps the problem a pure LP/MIP with no additional binary variables, and is typically faster than the equivalent SOS2 formulation.
+
+`power_discharge` (the scalar) continues to serve as a Big-M bound for the binary charge/discharge mutual-exclusion constraint and should be set to the hardware maximum. Batteries with a scalar `power_charge` are completely unaffected — no additional model components are created.
 
 ---
 

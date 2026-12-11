@@ -26,6 +26,8 @@ root = get_root()
 
 from ..utility import pandas_to_dict, pyomo_read_parameter, get_root, extract_properties
 from ..plotting import plot_streams
+from ..resources.pwl.pwl import _is_pwl_power, _parse_pwl_table, _is_concave
+
 
 def add_battery(model, inputs, parameter):
     
@@ -36,16 +38,36 @@ def add_battery(model, inputs, parameter):
     # assert parameter['batteries']['count'] == len(parameter['batteries']['data']), \
     #     f"Battery count expected ({parameter['batteries']['count']}) does not match configuration data provided ({len(parameter['batteries']['data'])})"
     
-    # list of required genset parameters
-    batParams =  ['capacity', 'efficiency_charging', 'efficiency_discharging', 
-                     'power_charge', 'power_discharge', 'self_discharging', 
-                     'soc_initial', 'soc_max', 'soc_min',
-                     'cycle_cost', 'battery_power']
-    # check that all gensets have required parameters
+    # list of required battery parameters
+    batParams = ['capacity', 'efficiency_charging', 'efficiency_discharging',
+                 'power_charge', 'power_discharge', 'self_discharging',
+                 'soc_initial', 'soc_max', 'soc_min',
+                 'cycle_cost', 'battery_power']
+    # check that all batteries have required parameters
     for bb in range(0, len(parameter['batteries'])):
         for pp in batParams:
-            assert pp in  parameter['batteries'][bb].keys(), \
+            assert pp in parameter['batteries'][bb].keys(), \
                 f'Battery {bb+1} missing required parameter: {pp}'
+
+    # pre-parse PWL tables and build a lookup
+    pwl_tables = {}  # {battery_name: (soc_pts, p_charge_pts, p_discharge_pts)}
+    for bat in parameter['batteries']:
+        pc = bat['power_charge']
+        if _is_pwl_power(pc):
+            soc_pts, p_chg, p_dis_raw = _parse_pwl_table(pc)
+            # discharge column is stored as <=0 in the table; convert to >=0 magnitude
+            p_dis = -p_dis_raw
+            pwl_tables[bat['name']] = (soc_pts, p_chg, p_dis)
+            if bat['soc_min'] < soc_pts[0] or bat['soc_max'] > soc_pts[-1]:
+                logging.warning(f"Battery {bat['name']}: SOC limits [{bat['soc_min']}, {bat['soc_max']}] "
+                                f"exceed the PWL table range [{soc_pts[0]}, {soc_pts[-1]}]. "
+                                "Power limits are extrapolated outside the table.")
+            # store peak values as scalars so extract_properties works for Big-M
+            bat['_power_charge_scalar'] = float(np.max(p_chg))
+            bat['_power_discharge_scalar'] = float(np.max(p_dis))
+        else:
+            bat['_power_charge_scalar'] = float(pc)
+            bat['_power_discharge_scalar'] = float(bat['power_discharge'])
                 
     # check that initial and final SOCs are within allowed bounds
     for b in range(0, len(parameter['batteries'])):
@@ -107,10 +129,15 @@ def add_battery(model, inputs, parameter):
                                 doc='battery charging efficiency [-]')
     model.bat_eff_discharge = Param(model.batteries, initialize=extract_properties(parameter, 'batteries', 'efficiency_discharging', batteryListInput), \
                                 doc='battery discharging efficiency [-]')
-    model.bat_power_charge = Param(model.batteries, initialize=extract_properties(parameter, 'batteries', 'power_charge', batteryListInput), \
-                                doc='battery max charging power [kW]')
-    model.bat_power_discharge = Param(model.batteries, initialize=extract_properties(parameter, 'batteries', 'power_discharge', batteryListInput), \
-                                doc='battery max discharging power [kW]')
+    # bat_power_charge / bat_power_discharge hold the peak (Big-M) values.
+    model.bat_power_charge = Param(
+        model.batteries,
+        initialize=extract_properties(parameter, 'batteries', '_power_charge_scalar', batteryListInput),
+        doc='battery max charging power [kW] (peak, used as Big-M)')
+    model.bat_power_discharge = Param(
+        model.batteries,
+        initialize=extract_properties(parameter, 'batteries', '_power_discharge_scalar', batteryListInput),
+        doc='battery max discharging power [kW] (peak, used as Big-M)')
     model.bat_self_discharge = Param(model.batteries, initialize=extract_properties(parameter, 'batteries', 'self_discharging', batteryListInput), \
                                 doc='battery self discharge rate [-/hr]')
     model.bat_soc_end = Param(model.batteries, initialize=extract_properties(parameter, 'batteries', 'soc_final', batteryListInput), \
@@ -127,8 +154,8 @@ def add_battery(model, inputs, parameter):
         model.bat_max_s = Param(model.batteries, initialize=extract_properties(parameter, 'batteries', 'maxS', batteryListInput), \
                                 doc='battery max apprent power [kVA]')
     except:
-        # if missing, just use max P
-        model.bat_max_s = Param(model.batteries, initialize=extract_properties(parameter, 'batteries', 'power_charge', batteryListInput), \
+        # if missing, use peak charge power as Big-M
+        model.bat_max_s = Param(model.batteries, initialize=extract_properties(parameter, 'batteries', '_power_charge_scalar', batteryListInput), \
                                 doc='battery max apprent power [kVA]')
 
     model.bat_cycle_cost = Param(model.batteries, \
@@ -267,9 +294,44 @@ def add_battery(model, inputs, parameter):
                                             sum(model.bat_capacity[battery] for battery in model.batteries)
     model.constraint_battery_soc_aggregation = Constraint(model.ts, rule=battery_soc_aggregation, \
                                                             doc='constraint battery SOC aggregation')
-    
 
-        
+    # PWL SOC-dependent power limits
+    if pwl_tables:
+
+        # one line P <= slope*SOC + intercept per segment, keyed by (battery, segment)
+        chg_line, dis_line = {}, {}
+        for b, (soc, p_chg, p_dis) in pwl_tables.items():
+            for lines, p, name in ((chg_line, p_chg, 'charging'), (dis_line, p_dis, 'discharging')):
+                # the lines only describe the curve exactly if it is concave
+                if not _is_concave(soc, p):
+                    raise ValueError(f"Battery {b}: PWL {name} curve is not concave. "
+                                     "Non-concave curves (SOS2) are currently not supported.")
+                for j, slope in enumerate(np.diff(p) / np.diff(soc)):
+                    # a flat segment is the peak, already covered by the var bound
+                    if slope != 0:
+                        lines[b, j] = (float(slope), float(p[j] - slope * soc[j]))
+
+        model.bat_pwl_chg_seg = Set(initialize=list(chg_line), dimen=2,
+                                    doc='PWL charge-limit segments (battery, j)')
+        model.bat_pwl_dis_seg = Set(initialize=list(dis_line), dimen=2,
+                                    doc='PWL discharge-limit segments (battery, j)')
+
+        def bat_pwl_charge_limit(model, ts, battery, j):
+            slope, icpt = chg_line[battery, j]
+            return model.battery_charge_grid_power[ts, battery] <= \
+                   slope * model.battery_soc[ts, battery] + icpt
+        model.constraint_bat_pwl_charge_limit = Constraint(
+            model.ts, model.bat_pwl_chg_seg, rule=bat_pwl_charge_limit,
+            doc='PWL SOC-dependent max charge power (LP, concave)')
+
+        def bat_pwl_discharge_limit(model, ts, battery, j):
+            slope, icpt = dis_line[battery, j]
+            return model.battery_discharge_grid_power[ts, battery] <= \
+                   slope * model.battery_soc[ts, battery] + icpt
+        model.constraint_bat_pwl_discharge_limit = Constraint(
+            model.ts, model.bat_pwl_dis_seg, rule=bat_pwl_discharge_limit,
+            doc='PWL SOC-dependent max discharge power (LP, concave)')
+
     # def sum_battery_energy(model, ts):
     #     return model.sum_battery_energy[ts] == sum(model.battery_energy[ts, battery] for battery in model.batteries)
     # model.constraint_sum_battery_energy = Constraint(model.ts, rule=sum_battery_energy, \
@@ -353,16 +415,16 @@ def add_battery(model, inputs, parameter):
     
     # Battery Charing XOR Discharging
     def battery_charge_XOR_discharge(model, ts, battery):
-        return model.battery_charge_power[ts, battery] <=  model.battery_chargeXORdischarge[ts, battery] \
-                                                            * model.bat_power_charge[battery] \
-                                                            * model.battery_available[ts, battery]
+        return model.battery_charge_grid_power[ts, battery] <=  model.battery_chargeXORdischarge[ts, battery] \
+                                                                 * model.bat_power_charge[battery] \
+                                                                 * model.battery_available[ts, battery]
     model.constraint_battery_charge_XOR_discharge = Constraint(model.ts, model.batteries, \
                                                                 rule=battery_charge_XOR_discharge, \
                                                                 doc='constraint battery charging xor discharging')  
     def battery_discharge_XOR_charge(model, ts, battery):
-        return model.battery_discharge_power[ts, battery] <=  (1 - model.battery_chargeXORdischarge[ts, battery]) \
-                                                                * model.bat_power_discharge[battery] \
-                                                                * model.battery_available[ts, battery]
+        return model.battery_discharge_grid_power[ts, battery] <=  (1 - model.battery_chargeXORdischarge[ts, battery]) \
+                                                                    * model.bat_power_discharge[battery] \
+                                                                    * model.battery_available[ts, battery]
     model.constraint_battery_discharge_XOR_charge = Constraint(model.ts, model.batteries, \
                                                                 rule=battery_discharge_XOR_charge, \
                                                                 doc='constraint battery discharging xor charging')
@@ -503,23 +565,18 @@ def add_battery(model, inputs, parameter):
                                                               doc='sum of all battery discharging')
             
     # sum site-wide battery input & output
-    def site_total_battery_charge(model, ts, nodes):
+    def site_total_battery_charge(model, ts):
         return model.sum_battery_charge_grid_power_site[ts] ==  sum(model.sum_battery_charge_grid_power[ts, node] for node in model.nodes)
-    model.constraint_site_total_battery_charge = Constraint(model.ts,  model.nodes, \
+    model.constraint_site_total_battery_charge = Constraint(model.ts, \
                                                                     rule=site_total_battery_charge, \
                                                                     doc='site total battery charging power')
         
-    def site_total_battery_discharge(model, ts, nodes):
+    def site_total_battery_discharge(model, ts):
         return model.sum_battery_discharge_grid_power_site[ts] ==  sum(model.sum_battery_discharge_grid_power[ts, node] for node in model.nodes)
-    model.constraint_site_total_battery_discharge = Constraint(model.ts,  model.nodes, \
+    model.constraint_site_total_battery_discharge = Constraint(model.ts, \
                                                                     rule=site_total_battery_discharge, \
                                                                     doc='site total battery discharging power')
-    
-            
-        
     return model
-
-
 
 # Converter
 def convert_battery(model, parameter):
@@ -554,7 +611,6 @@ def convert_battery(model, parameter):
                     'Battery {!s} AC Power [kW]'.format(b), 'Battery {!s} Regulation [-]'.format(b),
                     'Battery {!s} Reg Up [kW]'.format(b), 'Battery {!s} Reg Dn [kW]'.format(b),
                     'Battery {!s} Reg Power [kW]'.format(b)]
-
 
     df = pd.DataFrame(df).transpose()
     df.columns = columns
