@@ -18,7 +18,6 @@ import copy
 import logging
 from time import time
 import pandas as pd
-import pyutilib.subprocess.GlobalData
 
 from .models.make_model import construct_model_function
 from .utility import fix_bug_pyomo, check_solver, pyomo_read_parameter
@@ -49,7 +48,7 @@ logger = logging.getLogger(__name__)
 class DOPER:
     """wrapper class for DOPER"""
     def __init__(self, model=None, parameter=None, solver_name=None, solver_path='ipopt',
-                 output_list=None, singnal_handle=False, debug=False, pyomo_logger=logging.WARNING):
+                 output_list=None, debug=False, pyomo_logger=logging.WARNING):
         '''
             Initialization function of the DOPER package.
 
@@ -61,8 +60,6 @@ class DOPER:
                 solver_path (str): Full path to the solver. (default='ipopt')
                 pyomo_to_pandas (function): The function to convert the model output to a 
                     pandas.DataFrame. (default=None)
-                singnal_handle (bool): Flag to turn on the Python signal handling.
-                    It is recommended to use False in multiprocessing applications. (default=False)
                 debug (bool): Flag to enable debug mode. (default=False)
         '''
         logging.getLogger('pyomo.core').setLevel(pyomo_logger)
@@ -81,22 +78,11 @@ class DOPER:
             solver_name = os.path.split(solver_path)[-1].split('.')[0]
         self.solver_name = solver_name
         self.output_list = output_list
-        self.singnal_handle = singnal_handle
         self.debug = debug
-        self.signal_handling_toggle()
 
         self.model = None
         self.results_df = None
         self.summary = None
-
-    def signal_handling_toggle(self):
-        '''
-            Toggle the Python signal handling. 
-            
-            It is recommended to use disable signal handling in multiprocessing applications. But
-            this can lead to memory leak and Zombie processes.
-        '''
-        pyutilib.subprocess.GlobalData.DEFINE_SIGNAL_HANDLERS_DEFAULT = self.singnal_handle
 
     def initialize_model(self, data):
         '''
