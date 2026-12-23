@@ -3,3 +3,6 @@ matplotlib
 pyomo>6.0
 fmlc @ git+https://github.com/LBNL-ETA/FMLC@v2.6.0
 pymodbus>3.12
+scikit-learn
+scipy
+statsmodels
