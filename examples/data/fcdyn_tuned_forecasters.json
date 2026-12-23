@@ -1,0 +1,15 @@
+[
+  {
+    "name": "quantileregressionforest_0_autotuned",
+    "fun": "quantileregressionforest",
+    "parameter": {
+      "max_depth": 20,
+      "max_features": 0.1,
+      "min_samples_leaf": 2,
+      "min_samples_split": 2,
+      "n_estimators": 400
+    },
+    "probabilistic": true,
+    "description": "quantileregressionforest with hyperparameters tuned using self.tune_forecasters()"
+  }
+]
